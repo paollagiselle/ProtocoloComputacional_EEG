@@ -7,7 +7,6 @@
 
 import os
 import numpy as np
-import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
 from scipy import signal
@@ -20,6 +19,8 @@ from sklearn.metrics import (classification_report, confusion_matrix,
                              ConfusionMatrixDisplay, accuracy_score,
                              precision_score, recall_score, cohen_kappa_score)
 from sklearn.pipeline import Pipeline
+from sklearn.inspection import permutation_importance
+from scipy.stats import spearmanr
 import warnings
 warnings.filterwarnings('ignore')
 
@@ -218,15 +219,17 @@ def preprocessar_todos(sinais):
 def calcular_psd_banda(sinal, banda, fs=FS):
     """
     Calcula a Densidade Espectral de Potência (PSD) média
-    de um sinal em uma banda de frequência específica, usando o método de Welch.
+    de um sinal em uma banda de frequência específica,
+    usando o método de Welch.
     """
     lowcut, highcut = banda
-    freqs, psd = signal.welch(sinal, fs=fs, nperseg=fs*2, noverlap=fs, axis=0)
+    freqs, psd = signal.welch(sinal, fs=fs, nperseg=fs*2, axis=0)
     idx_banda = np.where((freqs >= lowcut) & (freqs <= highcut))[0]
     if len(idx_banda) == 0:
         return np.zeros(sinal.shape[1])
     potencia_banda = np.mean(psd[idx_banda, :], axis=0)
     return potencia_banda
+
 
 def extrair_caracteristicas(sinal, fs=FS):
     """
@@ -235,6 +238,7 @@ def extrair_caracteristicas(sinal, fs=FS):
     - Potência relativa em cada banda (normalizada pela potência total)
     - Razão Theta/Alpha (indicador de carga cognitiva)
     - Razão Beta/Alpha (indicador de alerta)
+
     Retorna um vetor de características 1D para uso no classificador.
     """
     vetor = []
@@ -263,6 +267,7 @@ def extrair_caracteristicas(sinal, fs=FS):
 
     return np.array(vetor)
 
+
 def extrair_todas_caracteristicas(sinais_processados):
     """Extrai características de todos os sinais."""
     print("\n[ETAPA 3] Extraindo características...")
@@ -275,6 +280,32 @@ def extrair_todas_caracteristicas(sinais_processados):
     print(f"  Bandas extraídas: {list(FREQUENCY_BANDS.keys())}")
     print(f"  Features por sinal: potência absoluta + relativa + razões espectrais")
     return X
+
+
+def nomes_features():
+    """
+    Gera os nomes de todas as 168 features, seguindo exatamente a mesma
+    ordem de montagem usada em extrair_caracteristicas():
+    1. Potência absoluta por banda (5 bandas x 14 canais = 70)
+    2. Potência relativa por banda (5 bandas x 14 canais = 70)
+    3. Razão Theta/Alpha por canal (14)
+    4. Razão Beta/Alpha por canal (14)
+    Necessário para identificar, no relatório de importância, a qual
+    banda/canal/razão cada uma das 168 colunas de X corresponde.
+    """
+    nomes = []
+    for nome_banda in FREQUENCY_BANDS:
+        for canal in CHANNEL_NAMES:
+            nomes.append(f'{nome_banda}_Abs_{canal}')
+    for nome_banda in FREQUENCY_BANDS:
+        for canal in CHANNEL_NAMES:
+            nomes.append(f'{nome_banda}_Rel_{canal}')
+    for canal in CHANNEL_NAMES:
+        nomes.append(f'RazaoThetaAlpha_{canal}')
+    for canal in CHANNEL_NAMES:
+        nomes.append(f'RazaoBetaAlpha_{canal}')
+    return nomes
+
 
 # =============================================================================
 # ETAPA 4 — TREINAMENTO E AVALIAÇÃO DOS MODELOS
@@ -375,7 +406,7 @@ def gerar_matriz_confusao(modelo, X, y, nome_modelo, results_path):
     print(f"\n  Relatório de Classificação — {nome_modelo}:")
     print(classification_report(y, y_pred, target_names=labels))
 
-    # ---- Métricas complementares (classe 1 = Carga Cognitiva como positiva) ----
+    # Métricas complementares (classe 1 = Carga Cognitiva como positiva)
     # Precisão e Recall/Sensibilidade da classe "Carga Cognitiva"
     precisao = precision_score(y, y_pred, pos_label=1)
     recall = recall_score(y, y_pred, pos_label=1)
@@ -408,7 +439,7 @@ def plotar_curva_roc(resultados, X, y, results_path):
     Gera a curva ROC e calcula a AUC para todos os modelos avaliados,
     a partir das probabilidades preditas via validação cruzada estratificada
     (mesmo esquema de partições k=5 usado nas demais métricas).
-    A classe positiva considerada é 1 (Carga Cognitiva). 
+    A classe positiva considerada é 1 (Carga Cognitiva).
     """
     from sklearn.model_selection import cross_val_predict
     from sklearn.metrics import roc_curve, auc
@@ -464,7 +495,7 @@ def plotar_psd_comparativo(sinais_processados, rotulos, results_path, fs=FS):
     def media_psd(sinais):
         psds = []
         for s in sinais:
-            freqs, psd = signal.welch(s, fs=fs, nperseg=fs*2, noverlap=fs, axis=0)
+            freqs, psd = signal.welch(s, fs=fs, nperseg=fs*2, axis=0)
             psds.append(np.mean(psd, axis=1))
         return freqs, np.mean(psds, axis=0), np.std(psds, axis=0)
 
@@ -550,38 +581,128 @@ def plotar_comparativo_modelos(resultados, results_path):
     plt.close()
     print(f"  Figura salva: {caminho}")
 
+
 # =============================================================================
-# RELATÓRIO FINAL DE MÉTRICAS (CSV)
+# IMPORTÂNCIA DAS CARACTERÍSTICAS (FEATURE IMPORTANCE)
 # =============================================================================
 
-def salvar_relatorio_csv(resultados, metricas_extra_por_modelo, results_path):
+def calcular_feature_importance(resultados, X, y, nomes_features_lista, n_repeats=30):
     """
-    Consolida as métricas de todos os modelos (acurácia e F1 médios ± desvio,
-    vindos da validação cruzada, e precisão/recall/especificidade/Kappa,
-    vindos da matriz de confusão agregada) em um único CSV.
+    Calcula a importância de cada uma das 168 features para cada modelo
+    usando Importância por Permutação (Permutation Importance).
     """
-    linhas = []
+    print("\n[ETAPA 6] Calculando importância das características (Permutation Importance)...")
+
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    X = np.array(X)
+    y = np.array(y)
+
+    importancias_por_modelo = {}
+
     for nome, res in resultados.items():
-        extra = metricas_extra_por_modelo[nome]
-        linhas.append({
-            'Modelo': nome,
-            'Acuracia_Media': res['acuracia_media'],
-            'Acuracia_DesvioPadrao': res['acuracia_std'],
-            'F1_Medio': res['f1_medio'],
-            'F1_DesvioPadrao': res['f1_std'],
-            'Precisao_CargaCognitiva': extra['precisao_carga'],
-            'Recall_CargaCognitiva': extra['recall_carga'],
-            'Especificidade_Repouso': extra['especificidade_repouso'],
-            'Kappa_Cohen': extra['kappa'],
-            'AUC': extra['auc']
-        })
+        modelo = res['modelo']
+        importancias_folds = []
 
-    df = pd.DataFrame(linhas)
-    caminho = os.path.join(results_path, 'relatorio_metricas.csv')
-    df.to_csv(caminho, index=False, float_format='%.4f')
-    print(f"\n  Relatório de métricas salvo em: {caminho}")
-    print(df.to_string(index=False))
-    return df
+        for treino_idx, teste_idx in cv.split(X, y):
+            modelo.fit(X[treino_idx], y[treino_idx])
+            resultado_perm = permutation_importance(
+                modelo, X[teste_idx], y[teste_idx],
+                n_repeats=n_repeats, random_state=42,
+                scoring='f1_weighted', n_jobs=-1
+            )
+            importancias_folds.append(resultado_perm.importances_mean)
+
+        importancia_media = np.mean(importancias_folds, axis=0)
+        importancia_std = np.std(importancias_folds, axis=0)
+
+        importancias_por_modelo[nome] = {
+            'media': importancia_media,
+            'std': importancia_std
+        }
+
+        top5_idx = np.argsort(importancia_media)[::-1][:5]
+        print(f"    {nome} — Top 5 features mais importantes:")
+        for i in top5_idx:
+            print(f"      {nomes_features_lista[i]:<30s}  {importancia_media[i]:.5f} ± {importancia_std[i]:.5f}")
+
+    return importancias_por_modelo
+
+
+def plotar_feature_importance(importancias_por_modelo, nomes_features_lista, results_path, top_n=15):
+    """Gera, para cada modelo, um gráfico de barras horizontais com as top_n features mais importantes."""
+    for nome, dados in importancias_por_modelo.items():
+        media = dados['media']
+        std = dados['std']
+        idx_ordenado = np.argsort(media)[::-1][:top_n]
+
+        nomes_top = [nomes_features_lista[i] for i in idx_ordenado][::-1]
+        valores_top = media[idx_ordenado][::-1]
+        erros_top = std[idx_ordenado][::-1]
+
+        cor = 'steelblue' if nome == 'Random Forest' else 'tomato'
+
+        fig, ax = plt.subplots(figsize=(8, 6))
+        ax.barh(range(top_n), valores_top, xerr=erros_top, color=cor, alpha=0.85, capsize=3)
+        ax.set_yticks(range(top_n))
+        ax.set_yticklabels(nomes_top, fontsize=9)
+        ax.set_xlabel('Importância por Permutação (queda média em F1-weighted)', fontsize=11)
+        ax.set_title(f'Top {top_n} Features Mais Importantes — {nome}', fontsize=13)
+        ax.grid(axis='x', alpha=0.3)
+        plt.tight_layout()
+
+        caminho = os.path.join(results_path, f'feature_importance_{nome.replace(" ", "_")}.png')
+        plt.savefig(caminho, dpi=150, bbox_inches='tight')
+        plt.close()
+        print(f"  Figura salva: {caminho}")
+
+
+def plotar_comparativo_feature_importance(importancias_por_modelo, nomes_features_lista, results_path, top_n=15):
+    """
+    Compara a importância das features entre os dois modelos: gera um
+    gráfico de dispersão (importância no Modelo A vs. importância no
+    Modelo B, feature a feature) e calcula a correlação de Spearman entre
+    os dois rankings, além de listar as features presentes no Top-N de
+    ambos os modelos simultaneamente.
+    """
+    nomes_modelos = list(importancias_por_modelo.keys())
+    if len(nomes_modelos) != 2:
+        return None
+
+    m1, m2 = nomes_modelos
+    imp1 = importancias_por_modelo[m1]['media']
+    imp2 = importancias_por_modelo[m2]['media']
+
+    correlacao, p_valor = spearmanr(imp1, imp2)
+
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.scatter(imp1, imp2, alpha=0.6, color='mediumpurple', edgecolor='white', s=40)
+    ax.set_xlabel(f'Importância — {m1}', fontsize=11)
+    ax.set_ylabel(f'Importância — {m2}', fontsize=11)
+    ax.set_title(f'Correlação entre Rankings de Importância\n(Spearman ρ = {correlacao:.3f}, p = {p_valor:.4f})',
+                 fontsize=12)
+    ax.grid(alpha=0.3)
+    plt.tight_layout()
+
+    caminho = os.path.join(results_path, 'comparativo_feature_importance.png')
+    plt.savefig(caminho, dpi=150, bbox_inches='tight')
+    plt.close()
+    print(f"  Figura salva: {caminho}")
+    print(f"\n    Correlação de Spearman entre rankings ({m1} vs {m2}): rho={correlacao:.4f} (p={p_valor:.4f})")
+
+    top1 = set(np.argsort(imp1)[::-1][:top_n])
+    top2 = set(np.argsort(imp2)[::-1][:top_n])
+    intersecao = top1 & top2
+    nomes_comuns = [nomes_features_lista[i] for i in intersecao]
+
+    print(f"    Features em comum no Top {top_n} de ambos os modelos ({len(nomes_comuns)}):")
+    for n in nomes_comuns:
+        print(f"      - {n}")
+
+    return {
+        'spearman_rho': correlacao,
+        'spearman_p': p_valor,
+        'features_comuns_topN': nomes_comuns
+    }
 
 
 # =============================================================================
@@ -621,9 +742,13 @@ if __name__ == "__main__":
         metricas_extra['auc'] = aucs[nome]
         metricas_extra_por_modelo[nome] = metricas_extra
 
-    salvar_relatorio_csv(resultados, metricas_extra_por_modelo, RESULTS_PATH)
+    #Importância das características (feature importance)
+    nomes_feats = nomes_features()
+    importancias = calcular_feature_importance(resultados, X, y, nomes_feats)
+    plotar_feature_importance(importancias, nomes_feats, RESULTS_PATH)
+    comparacao_importancia = plotar_comparativo_feature_importance(importancias, nomes_feats, RESULTS_PATH)
 
     print("\n" + "=" * 60)
     print("  PROTOCOLO CONCLUÍDO COM SUCESSO")
     print(f"  Resultados salvos em: {RESULTS_PATH}/")
-    print("=" * 60)   
+    print("=" * 60)
